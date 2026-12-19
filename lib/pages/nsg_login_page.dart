@@ -16,6 +16,7 @@ import 'package:nsg_data/password/nsg_login_password_strength.dart';
 import 'package:nsg_login/code_repeat_clock.dart';
 import 'package:nsg_login/password_strength_ui.dart';
 import 'package:nsg_login/helpers.dart';
+import 'package:nsg_login/l10n/nsg_login_localizations.dart';
 import 'package:nsg_login/main_login/main_login_type.dart';
 import 'package:nsg_login/nsg_login_params.dart';
 import 'package:nsg_login/phone_registration_gate.dart';
@@ -1136,14 +1137,14 @@ class LoginWidgetState extends State<LoginWidget> {
           child: Padding(
             padding: const EdgeInsets.only(top: 10, bottom: 10),
             child: HoverWidget(
-              hoverChild: const Text(
-                'Try another login method',
-                style: TextStyle(),
+              hoverChild: Text(
+                NsgLoginLocalizations.of(context)?.try_another_login_method ?? 'Try another login method',
+                style: const TextStyle(),
               ),
               onHover: (PointerEnterEvent event) {},
-              child: const Text(
-                'Try another login method',
-                style: TextStyle(decoration: TextDecoration.underline),
+              child: Text(
+                NsgLoginLocalizations.of(context)?.try_another_login_method ?? 'Try another login method',
+                style: const TextStyle(decoration: TextDecoration.underline),
               ),
             ),
           ),
