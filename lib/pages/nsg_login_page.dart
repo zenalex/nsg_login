@@ -157,6 +157,10 @@ class LoginWidgetState extends State<LoginWidget> {
   bool _loginResultHandled = false;
   bool _closeHandled = false;
 
+  /// Запрос к серверу в пути (#6003). Отдельный слушатель, а не setState:
+  /// перерисовываются только кнопки, поля ввода не трогаются.
+  final _pending = ValueNotifier<bool>(false);
+
   ///Текст ошибки под полем ввода проверочного кода.
   ///Снекбар (nsgSnackbar → Flushbar) — единственный канал показа ошибки, и он
   ///молча теряется в нескольких случаях: overlay ещё/уже не смонтирован,
@@ -215,6 +219,7 @@ class LoginWidgetState extends State<LoginWidget> {
     if (updateTimer != null) {
       updateTimer!.cancel();
     }
+    _pending.dispose();
     super.dispose();
   }
 
@@ -339,6 +344,7 @@ class LoginWidgetState extends State<LoginWidget> {
                                                 ? nsgtheme.colorPrimary
                                                 : nsgtheme.colorSecondary,
                                             onPressed: () {
+                                              if (_pending.value) return;
                                               currentState =
                                                   NsgLoginState.login;
                                               setState(() {});
@@ -367,6 +373,7 @@ class LoginWidgetState extends State<LoginWidget> {
                                                 ? nsgtheme.colorPrimary
                                                 : nsgtheme.colorSecondary,
                                             onPressed: () {
+                                              if (_pending.value) return;
                                               currentState =
                                                   NsgLoginState.registration;
                                               setState(() {});
@@ -547,6 +554,58 @@ class LoginWidgetState extends State<LoginWidget> {
     } else {}
   }
 
+  /// Один запрос за раз; кнопка освобождается при любом исходе.
+  Future<void> _runServerAction(Future<void> Function() request) async {
+    if (_pending.value) return;
+    _pending.value = true;
+    try {
+      await request();
+    } catch (_) {
+      if (mounted) {
+        widget.widgetParams.showError(
+          context,
+          widget.widgetParams.textCheckInternet,
+        );
+      }
+    } finally {
+      if (mounted) _pending.value = false;
+    }
+  }
+
+  Widget _actionButton({
+    required String text,
+    required VoidCallback onPressed,
+    EdgeInsets? margin,
+  }) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: _pending,
+      builder: (context, pending, _) => Stack(
+        alignment: Alignment.center,
+        children: [
+          NsgButton(
+            margin: margin,
+            disabled: pending,
+            onPressed: onPressed,
+            text: pending ? '' : text,
+          ),
+          if (pending)
+            Padding(
+              padding: margin ?? EdgeInsets.zero,
+              child: SizedBox(
+                key: const ValueKey('nsgLogin.progress'),
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: nsgtheme.colorMainText,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   ///Запросить код проверки в виде СМС или t-mail в зависимости от loginType
   void doSmsRequest(
     BuildContext context, {
@@ -554,6 +613,7 @@ class LoginWidgetState extends State<LoginWidget> {
     String? password,
     required String firebaseToken,
   }) {
+    if (_pending.value) return;
     if (!_formKey.currentState!.validate()) return;
     if (currentState == NsgLoginState.registration &&
         phoneRegistrationCodeBlocked(
@@ -574,51 +634,33 @@ class LoginWidgetState extends State<LoginWidget> {
       captchaCode = '';
     }
 
-    if (widget.widgetParams.usePasswordLogin) {
-      //Регистрация нового пользователя/восстановление пароля по e-mail или вход по паролю
-      //Определяется наличием или отсутствием captchaCode
-      widget.provider
-          .phoneLoginPassword(
-            phoneNumber: loginType == NsgLoginType.phone ? phoneNumber : email,
-            securityCode: captchaCode,
-            loginType: loginType,
-          )
-          .then((value) {
-            if (mounted) {
-              // ignore: use_build_context_synchronously
-              checkRequestSMSanswer(context, value);
-            }
-          })
-          .catchError((e) {
-            if (mounted && context.mounted) {
-              widget.widgetParams.showError(
-                context,
-                widget.widgetParams.textCheckInternet,
+    final byPhone = loginType == NsgLoginType.phone;
+    final login = byPhone ? phoneNumber : email;
+    final code = captchaCode;
+    unawaited(
+      _runServerAction(() async {
+        //Регистрация нового пользователя/восстановление пароля по e-mail или вход по паролю
+        //Определяется наличием или отсутствием captchaCode
+        final answer = widget.widgetParams.usePasswordLogin
+            ? await widget.provider.phoneLoginPassword(
+                phoneNumber: login,
+                securityCode: code,
+                loginType: loginType,
+              )
+            : await widget.provider.phoneLoginRequestSMS(
+                phoneNumber: login,
+                securityCode: code,
+                loginType: loginType,
+                firebaseToken: firebaseToken,
               );
-            }
-          });
-    } else {
-      widget.provider
-          .phoneLoginRequestSMS(
-            phoneNumber: loginType == NsgLoginType.phone ? phoneNumber : email,
-            securityCode: captchaCode,
-            loginType: loginType,
-            firebaseToken: firebaseToken,
-          )
-          .then((value) {
-            if (mounted && context.mounted) {
-              checkRequestSMSanswer(context, value);
-            }
-          })
-          .catchError((e) {
-            if (mounted && context.mounted) {
-              widget.widgetParams.showError(
-                context,
-                widget.widgetParams.textCheckInternet,
-              );
-            }
-          });
-    }
+        if (!mounted || !context.mounted) return;
+        checkRequestSMSanswer(context, answer);
+        // Код ушёл на [login], подтверждать его нужно с тем же адресом.
+        if (currentState == NsgLoginState.verification) {
+          byPhone ? phoneNumber = login : email = login;
+        }
+      }),
+    );
   }
 
   void refreshCaptcha() {
@@ -724,6 +766,7 @@ class LoginWidgetState extends State<LoginWidget> {
                   radio: true,
                   label: widget.widgetParams.textEnterEmail,
                   onPressed: (bool currentValue) {
+                    if (_pending.value) return;
                     setState(() {
                       loginType = NsgLoginType.email;
                     });
@@ -738,6 +781,7 @@ class LoginWidgetState extends State<LoginWidget> {
                   radio: true,
                   label: widget.widgetParams.textEnterPhone,
                   onPressed: (bool currentValue) {
+                    if (_pending.value) return;
                     setState(() {
                       loginType = NsgLoginType.phone;
                     });
@@ -870,7 +914,7 @@ class LoginWidgetState extends State<LoginWidget> {
             ),
           ),
         ),
-      NsgButton(
+      _actionButton(
         margin: const EdgeInsets.only(top: 10),
         onPressed: () {
           widget.widgetParams.phoneNumber = phoneNumber;
@@ -890,6 +934,7 @@ class LoginWidgetState extends State<LoginWidget> {
               padding: const EdgeInsets.only(top: 10),
               child: InkWell(
                 onTap: () {
+                  if (_pending.value) return;
                   setState(() {
                     currentState = NsgLoginState.registration;
                     loginType = registrationIdentityType(
@@ -940,6 +985,7 @@ class LoginWidgetState extends State<LoginWidget> {
                   radio: true,
                   label: widget.widgetParams.textEnterEmail,
                   onPressed: (bool currentValue) {
+                    if (_pending.value) return;
                     setState(() {
                       loginType = NsgLoginType.email;
                     });
@@ -954,6 +1000,7 @@ class LoginWidgetState extends State<LoginWidget> {
                   radio: true,
                   label: widget.widgetParams.textEnterPhone,
                   onPressed: (bool currentValue) {
+                    if (_pending.value) return;
                     setState(() {
                       loginType = NsgLoginType.phone;
                     });
@@ -1007,7 +1054,7 @@ class LoginWidgetState extends State<LoginWidget> {
       const SizedBox(height: 15),
 
       /// GET CODE кнопка
-      NsgButton(
+      _actionButton(
         margin: EdgeInsets.zero,
         onPressed: () {
           doSmsRequest(
@@ -1130,6 +1177,7 @@ class LoginWidgetState extends State<LoginWidget> {
         padding: const EdgeInsets.only(top: 10),
         child: InkWell(
           onTap: () {
+            if (_pending.value) return;
             currentState = NsgLoginState.login;
             // captchaCode = '';
             setState(() {});
@@ -1152,7 +1200,7 @@ class LoginWidgetState extends State<LoginWidget> {
       ),
 
       /// CONFIRM кнопка
-      NsgButton(
+      _actionButton(
         margin: EdgeInsets.zero,
         onPressed: () {
           setNewPassword(
@@ -1255,6 +1303,7 @@ class LoginWidgetState extends State<LoginWidget> {
               .where((i) => i is! MainLoginType)
               .map((i) {
                 Future<void> onSocialTap() async {
+                  if (_pending.value) return;
                   nsgFutureProgressAndException(
                     func: () async {
                       try {
@@ -1339,6 +1388,7 @@ class LoginWidgetState extends State<LoginWidget> {
     required NsgLoginType loginType,
     required String newPassword,
   }) async {
+    if (_pending.value) return;
     if (!_formKey.currentState!.validate()) return;
     //Код короче 6 цифр форма пропускает (валидатор нейтрализован обёрткой в
     //_getInput), а сервер на такой запрос отвечает тем же «неверный код» —
@@ -1350,23 +1400,16 @@ class LoginWidgetState extends State<LoginWidget> {
     if (_verificationError != '') {
       setState(() => _verificationError = '');
     }
-    widget.provider
-        .phoneLogin(
-          phoneNumber: loginType == NsgLoginType.phone ? phoneNumber : email,
-          securityCode: securityCode,
-          register: true,
-          newPassword: newPassword,
-        )
-        // ignore: use_build_context_synchronously
-        .then((value) => checkRequestNewPasswordanswer(context, value))
-        .catchError((e) {
-          if (context.mounted) {
-            widget.widgetParams.showError(
-              context,
-              widget.widgetParams.textCheckInternet,
-            );
-          }
-        });
+    await _runServerAction(() async {
+      final answer = await widget.provider.phoneLogin(
+        phoneNumber: loginType == NsgLoginType.phone ? phoneNumber : email,
+        securityCode: securityCode,
+        register: true,
+        newPassword: newPassword,
+      );
+      if (!mounted || !context.mounted) return;
+      checkRequestNewPasswordanswer(context, answer);
+    });
   }
 
   ///Проверка результата попытки установить новый пароль пользователя фукцией setNewPassword
