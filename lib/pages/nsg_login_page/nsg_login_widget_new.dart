@@ -84,10 +84,26 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
   bool _obscureNewPassword2 = true;
   bool _telegramRecovery = false;
   bool _passwordCanSkip = false;
-  bool _telegramRecoveryBusy = false;
+
+  /// Действие, которое ждёт ответ сервера (#6003): `null` — запроса нет.
+  /// Пока оно задано, его кнопка показывает прогресс, второй запрос не уходит,
+  /// а вкладки и переходы стоят: ответ разбирается по [currentState].
+  /// Срок запроса задаёт провайдер, отдельного таймера здесь нет.
+  String? _pendingAction;
+
+  /// Канал подтверждения номера в мессенджере. Ждёт человека до пяти минут,
+  /// поэтому запирает только кнопки мессенджеров, вход паролем доступен.
+  String? _pendingMessenger;
+  bool _messengerDialogOpen = false;
+
+  bool get _busy => _pendingAction != null;
   String _telegramRecoveryText = '';
 
   static int stagePreLogin = 1;
+
+  static const _sendAction = 'send';
+  static const _confirmAction = 'confirm';
+  static const _savePasswordAction = 'savePassword';
 
   final _formKey = GlobalKey<FormState>();
   TextEditingController? _captchaController;
@@ -361,7 +377,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
           ? nsgtheme.colorPrimary
           : nsgtheme.colorSecondary, //TODO: Поправить цвета
       child: InkWell(
-        onTap: onTap,
+        onTap: _busy ? null : onTap,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 14),
           child: Text(
@@ -411,37 +427,84 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
     );
   }
 
+  /// Один запрос за раз. Кнопка освобождается при любом исходе, ошибка связи
+  /// показывается здесь же, после закрытия экрана ничего не меняется.
+  Future<void> _runServerAction(
+    String action,
+    Future<void> Function() request,
+  ) async {
+    if (_busy) return;
+    setState(() => _pendingAction = action);
+    try {
+      await request();
+    } catch (_) {
+      if (mounted) {
+        widget.widgetParams.showError(
+          context,
+          widget.widgetParams.textCheckInternet,
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _pendingAction = null);
+    }
+  }
+
+  Widget _progress(Color color) => SizedBox(
+    key: const ValueKey('nsgLogin.progress'),
+    width: 18,
+    height: 18,
+    child: CircularProgressIndicator(strokeWidth: 2, color: color),
+  );
+
+  /// [busy] — запрос отправила эта кнопка. [enabled] — своё условие кнопки;
+  /// любой запрос экрана выключает её и без него.
   Widget _primaryButton({
     Key? key,
     required VoidCallback onPressed,
     required String text,
+    bool busy = false,
+    bool enabled = true,
   }) {
+    final active = enabled && !_busy;
     return Material(
       key: key,
-      color: nsgtheme.colorPrimary,
+      color: active || busy
+          ? nsgtheme.colorPrimary
+          : nsgtheme.colorPrimary.withAlpha(128),
       borderRadius: BorderRadius.circular(12),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
-        onTap: onPressed,
+        onTap: active ? onPressed : null,
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 14),
-          child: Text(
-            text.toUpperCase(),
-            textAlign: TextAlign.center,
-            style: TextStyle(
-              color: nsgtheme.colorBase.b0,
-              fontWeight: FontWeight.bold,
-              fontSize: nsgtheme.sizeL,
-            ),
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              // Подпись остаётся в разметке: высота кнопки не прыгает.
+              Opacity(
+                opacity: busy ? 0 : 1,
+                alwaysIncludeSemantics: true,
+                child: Text(
+                  text.toUpperCase(),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: nsgtheme.colorBase.b0,
+                    fontWeight: FontWeight.bold,
+                    fontSize: nsgtheme.sizeL,
+                  ),
+                ),
+              ),
+              if (busy) _progress(nsgtheme.colorBase.b0),
+            ],
           ),
         ),
       ),
     );
   }
 
-  Widget _link(String text, VoidCallback onTap) {
-    return InkWell(
-      onTap: onTap,
+  Widget _link(String text, VoidCallback onTap, {bool busy = false}) {
+    final link = InkWell(
+      onTap: _busy ? null : onTap,
       child: HoverWidget(
         hoverChild: Text(text, style: TextStyle(color: nsgtheme.colorText)),
         onHover: (_) {},
@@ -454,6 +517,15 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
           ),
         ),
       ),
+    );
+    if (!busy) return link;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(child: link),
+        const SizedBox(width: 8),
+        _progress(nsgtheme.colorText),
+      ],
     );
   }
 
@@ -604,6 +676,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
     String? password,
     required String firebaseToken,
   }) {
+    if (_busy) return;
     if (!_formKey.currentState!.validate()) {
       return;
     }
@@ -625,48 +698,32 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
       captchaCode = '';
     }
 
-    if (widget.widgetParams.usePasswordLogin) {
-      widget.provider
-          .phoneLoginPassword(
-            phoneNumber: loginType == NsgLoginType.phone ? phoneNumber : email,
-            securityCode: captchaCode,
-            loginType: loginType,
-          )
-          .then((value) {
-            if (mounted) {
-              checkRequestSMSanswer(context, value);
-            }
-          })
-          .catchError((e) {
-            if (mounted && context.mounted) {
-              widget.widgetParams.showError(
-                context,
-                widget.widgetParams.textCheckInternet,
+    final byPhone = loginType == NsgLoginType.phone;
+    final login = byPhone ? phoneNumber : email;
+    final code = captchaCode;
+    unawaited(
+      _runServerAction(_sendAction, () async {
+        final answer = widget.widgetParams.usePasswordLogin
+            ? await widget.provider.phoneLoginPassword(
+                phoneNumber: login,
+                securityCode: code,
+                loginType: loginType,
+              )
+            : await widget.provider.phoneLoginRequestSMS(
+                phoneNumber: login,
+                securityCode: code,
+                loginType: loginType,
+                firebaseToken: firebaseToken,
               );
-            }
-          });
-    } else {
-      widget.provider
-          .phoneLoginRequestSMS(
-            phoneNumber: loginType == NsgLoginType.phone ? phoneNumber : email,
-            securityCode: captchaCode,
-            loginType: loginType,
-            firebaseToken: firebaseToken,
-          )
-          .then((value) {
-            if (mounted && context.mounted) {
-              checkRequestSMSanswer(context, value);
-            }
-          })
-          .catchError((e) {
-            if (mounted && context.mounted) {
-              widget.widgetParams.showError(
-                context,
-                widget.widgetParams.textCheckInternet,
-              );
-            }
-          });
-    }
+        if (!mounted || !context.mounted) return;
+        checkRequestSMSanswer(context, answer);
+        // Код ушёл на [login]: правка поля за время ожидания не должна
+        // подменить адрес, с которым код потом подтверждают.
+        if (currentState == NsgLoginState.verification) {
+          byPhone ? phoneNumber = login : email = login;
+        }
+      }),
+    );
   }
 
   void refreshCaptcha() {
@@ -674,16 +731,17 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
     if (!widget.widgetParams.useCaptcha) {
       return;
     }
-    _loadCaptureImage().then(
-      (value) => setState(() {
+    _loadCaptureImage().then((value) {
+      if (!mounted) return;
+      setState(() {
         captureImage = value;
         _captchaController!.value = TextEditingValue.empty;
         isCaptchaLoading = false;
         updateTimer?.cancel();
         secondsLeft = 120;
         updateTimer = Timer.periodic(const Duration(seconds: 1), captchaTimer);
-      }),
-    );
+      });
+    });
   }
 
   void captchaTimer(Timer timer) {
@@ -926,14 +984,16 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                _link(widget.widgetParams.textTelegramRecovery, () {
-                  if (_telegramRecoveryBusy) return;
-                  unawaited(_requestTelegramRecovery(context, 'telegram'));
-                }),
-                _link(widget.widgetParams.textMaxRecovery, () {
-                  if (_telegramRecoveryBusy) return;
-                  unawaited(_requestTelegramRecovery(context, 'max'));
-                }),
+                _link(
+                  widget.widgetParams.textTelegramRecovery,
+                  () => unawaited(_requestTelegramRecovery(context, 'telegram')),
+                  busy: _pendingAction == 'recovery.telegram',
+                ),
+                _link(
+                  widget.widgetParams.textMaxRecovery,
+                  () => unawaited(_requestTelegramRecovery(context, 'max')),
+                  busy: _pendingAction == 'recovery.max',
+                ),
               ],
             ),
           ),
@@ -996,6 +1056,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
         padding: const EdgeInsets.only(top: 10),
         child: _primaryButton(
           text: widget.widgetParams.headerMessageLogin,
+          busy: _pendingAction == _sendAction,
           onPressed: () {
             widget.widgetParams.phoneNumber = phoneNumber;
             widget.widgetParams.loginType = loginType;
@@ -1087,11 +1148,15 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
         ),
         _primaryButton(
           text: 'Telegram',
+          busy: _pendingMessenger == 'telegram',
+          enabled: _pendingMessenger == null,
           onPressed: () => unawaited(_messengerAccess(context, 'telegram')),
         ),
         const SizedBox(height: 8),
         _primaryButton(
           text: 'MAX',
+          busy: _pendingMessenger == 'max',
+          enabled: _pendingMessenger == null,
           onPressed: () => unawaited(_messengerAccess(context, 'max')),
         ),
         const SizedBox(height: 16),
@@ -1169,6 +1234,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
       const SizedBox(height: 4),
       _primaryButton(
         text: widget.widgetParams.textSendSms,
+        busy: _pendingAction == _sendAction,
         onPressed: () {
           doSmsRequest(
             context,
@@ -1342,11 +1408,13 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
       Padding(
         padding: const EdgeInsets.only(top: 10),
         child: InkWell(
-          onTap: () {
-            currentState = NsgLoginState.login;
-            _telegramRecovery = false;
-            setState(() {});
-          },
+          onTap: _busy
+              ? null
+              : () {
+                  currentState = NsgLoginState.login;
+                  _telegramRecovery = false;
+                  setState(() {});
+                },
           child: Padding(
             padding: const EdgeInsets.only(top: 10, bottom: 10),
             child: HoverWidget(
@@ -1365,6 +1433,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
       ),
       _primaryButton(
         text: widget.widgetParams.textConfirm,
+        busy: _pendingAction == _confirmAction,
         onPressed: () {
           setNewPassword(
             context,
@@ -1492,6 +1561,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
               }
             }
             Future<void> onSocialTap() async {
+              if (_busy) return;
               nsgFutureProgressAndException(
                 func: () async {
                   try {
@@ -1623,6 +1693,8 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
     final begin = widget.widgetParams.beginMessengerPhone;
     final poll = widget.widgetParams.pollMessengerPhone;
     if (begin == null || poll == null) return;
+    if (_busy || _messengerDialogOpen) return;
+    _messengerDialogOpen = true;
     final outcome = await showDialog<MessengerPhoneDialogOutcome>(
       context: context,
       builder: (_) => MessengerPhoneDialog(
@@ -1636,7 +1708,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
         fixedChannel: fixedChannel,
         initialPhone: fixedChannel == null ? null : phoneNumber,
       ),
-    );
+    ).whenComplete(() => _messengerDialogOpen = false);
     if (!context.mounted || outcome == null) return;
     phoneNumber = outcome.phone;
     if (outcome.accessConfirmed) {
@@ -1665,7 +1737,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
 
   Future<void> _messengerAccess(BuildContext context, String channel) async {
     final request = widget.widgetParams.requestMessengerPhoneAccess;
-    if (request == null || _telegramRecoveryBusy) return;
+    if (request == null || _busy || _pendingMessenger != null) return;
     if (!isPhoneValid(phoneNumber) || phoneNumber.length < 9) {
       widget.widgetParams.showError(
         context,
@@ -1673,7 +1745,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
       );
       return;
     }
-    _telegramRecoveryBusy = true;
+    setState(() => _pendingMessenger = channel);
     try {
       final code = await request(phoneNumber, channel);
       if (!context.mounted || code == -1) return;
@@ -1697,7 +1769,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
         widget.widgetParams.textCheckInternet,
       );
     } finally {
-      _telegramRecoveryBusy = false;
+      if (mounted) setState(() => _pendingMessenger = null);
     }
   }
 
@@ -1706,7 +1778,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
     String channel,
   ) async {
     final request = widget.widgetParams.requestTelegramRecovery;
-    if (request == null || _telegramRecoveryBusy) return;
+    if (request == null || _busy) return;
     if (!isPhoneValid(phoneNumber) || phoneNumber.length < 9) {
       widget.widgetParams.showError(
         context,
@@ -1714,25 +1786,18 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
       );
       return;
     }
-    _telegramRecoveryBusy = true;
-    try {
-      final result = await request(phoneNumber, channel);
-      if (!context.mounted) return;
+    final phone = phoneNumber;
+    await _runServerAction('recovery.$channel', () async {
+      final result = await request(phone, channel);
+      if (!mounted) return;
       setState(() {
+        phoneNumber = phone;
         _telegramRecovery = true;
         _telegramRecoveryText = result.message;
         loginType = NsgLoginType.phone;
         currentState = NsgLoginState.verification;
       });
-    } catch (_) {
-      if (!context.mounted) return;
-      widget.widgetParams.showError(
-        context,
-        widget.widgetParams.textCheckInternet,
-      );
-    } finally {
-      _telegramRecoveryBusy = false;
-    }
+    });
   }
 
   void _enterApp() {
@@ -1825,15 +1890,20 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
           padding: const EdgeInsets.only(top: 8),
           child: TextButton(
             key: const ValueKey('nsgLogin.setPassword.later'),
-            onPressed: _enterApp,
+            onPressed: _busy ? null : _enterApp,
             child: Text(text.textMessengerPhonePasswordLater),
           ),
         ),
-      _primaryButton(text: text.textConfirm, onPressed: _saveMessengerPassword),
+      _primaryButton(
+        text: text.textConfirm,
+        busy: _pendingAction == _savePasswordAction,
+        onPressed: _saveMessengerPassword,
+      ),
     ];
   }
 
   Future<void> _saveMessengerPassword() async {
+    if (_busy) return;
     if (!_formKey.currentState!.validate()) return;
     final set = widget.widgetParams.setMessengerPassword;
     if (set == null) {
@@ -1843,7 +1913,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
       );
       return;
     }
-    try {
+    await _runServerAction(_savePasswordAction, () async {
       final code = await set(newPassword1);
       if (!mounted) return;
       if (code == 0) {
@@ -1854,13 +1924,7 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
         context,
         widget.widgetParams.textMessengerPhonePasswordFailed,
       );
-    } catch (_) {
-      if (!mounted) return;
-      widget.widgetParams.showError(
-        context,
-        widget.widgetParams.textCheckInternet,
-      );
-    }
+    });
   }
 
   void setNewPassword(
@@ -1869,26 +1933,22 @@ class _LoginWidgetNewState extends State<LoginWidgetNew> {
     required NsgLoginType loginType,
     required String newPassword,
   }) {
+    if (_busy) return;
     if (!_formKey.currentState!.validate()) {
       return;
     }
-    widget.provider
-        .phoneLogin(
+    unawaited(
+      _runServerAction(_confirmAction, () async {
+        final answer = await widget.provider.phoneLogin(
           phoneNumber: loginType == NsgLoginType.phone ? phoneNumber : email,
           securityCode: securityCode,
           register: true,
           newPassword: newPassword,
-        )
-        // ignore: use_build_context_synchronously
-        .then((value) => checkRequestNewPasswordanswer(context, value))
-        .catchError((e) {
-          if (context.mounted) {
-            widget.widgetParams.showError(
-              context,
-              widget.widgetParams.textCheckInternet,
-            );
-          }
-        });
+        );
+        if (!mounted || !context.mounted) return;
+        checkRequestNewPasswordanswer(context, answer);
+      }),
+    );
   }
 
   void checkRequestNewPasswordanswer(
